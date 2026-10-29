@@ -589,7 +589,7 @@ let mapDemoModule;
 function loadMapDemo(){
   if(window.ZebrolMapPhase1)return Promise.resolve(window.ZebrolMapPhase1);
   if(!mapDemoModule)mapDemoModule=new Promise((resolve,reject)=>{
-    const script=document.createElement('script');script.src='zebrol-map.js?v=map-demo-42';
+    const script=document.createElement('script');script.src='zebrol-map.js?v=map-demo-43';
     const timer=setTimeout(()=>fail(),15000);
     function fail(){clearTimeout(timer);script.remove();mapDemoModule=null;reject(new Error('Não foi possível carregar o mapa. Confira a conexão e tente novamente.'));}
     script.onerror=fail;script.onload=()=>{clearTimeout(timer);if(window.ZebrolMapPhase1)resolve(window.ZebrolMapPhase1);else fail();};document.head.appendChild(script);
@@ -620,6 +620,7 @@ function MapDemoButton({user}){
         const set=await request('/api/map-demo-set',{},controller.signal);if(stopped)return;
         if(!Array.isArray(set.ids)||set.ids.length>300||new Set(set.ids).size!==set.ids.length)throw new Error('Conjunto inválido.');
         unsubscribe=window.ZebrolMapDemoRecords.watch({ids:set.ids,signal:controller.signal,
+          subscribeAll:set.auto?((next,error)=>db.collection('users').doc(dataOwner(user.uid)).collection('items').limit(301).onSnapshot({includeMetadataChanges:true},next,error)):undefined,
           subscribe:(ids,next,error)=>db.collection('users').doc(dataOwner(user.uid)).collection('items')
             .where(firebase.firestore.FieldPath.documentId(),'in',ids).onSnapshot({includeMetadataChanges:true},next,error),
           requestBatch:(ids,signal)=>request('/api/map-locations',{ids},signal),

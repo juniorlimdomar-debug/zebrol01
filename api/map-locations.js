@@ -12,7 +12,7 @@ module.exports=async(req,res)=>{
   const body=typeof req.body==='string'?JSON.parse(req.body):req.body||{},ids=body.ids;
   if(!Array.isArray(ids)||!ids.length||ids.length>30||new Set(ids).size!==ids.length||ids.some(id=>typeof id!=='string'||!id||id.length>150||id.includes('/')))
    return res.status(400).json({error:'Lote inválido.'});
-  const set=await cohort.load({json,root:ROOT,owner:OWNER,uid,token});
+  const automatic=cohort.auto(),set=automatic?{members:ids.map(id=>({id}))}:await cohort.load({json,root:ROOT,owner:OWNER,uid,token});
   const allowed=new Map(set.members.map(m=>[m.id,m]));
   if(ids.some(id=>!allowed.has(id)))return res.status(403).json({error:'Cadastro fora do conjunto autorizado.'});
   const prefix=ROOT.replace('https://firestore.googleapis.com/v1/','')+'/users/'+OWNER+'/items/';
@@ -23,9 +23,9 @@ module.exports=async(req,res)=>{
   const rows=[],results=new Map();
   for(const id of ids){
    const doc=found.get(prefix+id);
-   if(!doc){results.set(id,missing.has(prefix+id)?{id,record:null,removed:true}:{id,error:'Não foi possível conferir este cadastro.',status:503});continue;}
-   if(doc.createTime!==allowed.get(id).createdAt){results.set(id,{id,record:null,removed:true});continue;}
-   try{rows.push(parseRecord(doc,true));}catch(e){results.set(id,{id,record:null,unusable:true});}
+   if(!doc){if(missing.has(prefix+id))await cache.forget(json,id);results.set(id,missing.has(prefix+id)?{id,record:null,removed:true}:{id,error:'Não foi possível conferir este cadastro.',status:503});continue;}
+   if(!automatic&&doc.createTime!==allowed.get(id).createdAt){results.set(id,{id,record:null,removed:true});continue;}
+   try{const row=parseRecord(doc,true);rows.push(row);}catch(e){if(e.status!==409&&e.status!==422)throw e;await cache.forget(json,id);results.set(id,{id,record:null,unusable:true});}
   }
   for(const row of await cache.readMany(json,rows))results.set(row.id,row);
   return res.status(200).json({results:ids.map(id=>results.get(id)),usage:await quotaStatus(uid).catch(()=>null)});

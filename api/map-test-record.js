@@ -50,7 +50,7 @@ async function record(token,member){
     if(response.status===404)return null;
     if(!response.ok)throw fail(response.status===403?403:503,'Não foi possível conferir o cadastro autorizado.');
     const doc=await response.json();
-    if(doc.createTime!==member.createdAt)throw fail(409,'Cadastro recriado depois da seleção; não incluído no teste.');
+    if(member.createdAt&&doc.createTime!==member.createdAt)throw fail(409,'Cadastro recriado depois da seleção; não incluído no teste.');
     return parseRecord(doc,true);
   }
   const {data}=await json(`${ROOT}/users/${OWNER}:runQuery`,{
@@ -78,97 +78,90 @@ function parseRecord(doc,cohort){
   const id=doc.name.split('/').pop();
   return {id,address,point,inputKey:JSON.stringify([id,address,point])};
 }
-function quotaKeys(uid){
-  const day=new Date().toISOString().slice(0,10),hash=crypto.createHash('sha256').update(uid).digest('hex');
-  return {day,keys:['zebrol:test-map:global:'+day,'zebrol:test-map:'+hash+':'+day]};
+function renewalLimit(){const n=Number(process.env.ZEBROL_MAP_RENEWALS_PER_DAY??5);return Number.isSafeInteger(n)&&n>=0&&n<=100?n:5;}
+function quotaKeys(uid){const day=new Date().toISOString().slice(0,10),hash=crypto.createHash('sha256').update(uid).digest('hex');return {day,keys:['zebrol:test-map:global:'+day,'zebrol:test-map:'+hash+':'+day,'zebrol:test-map:renewals:'+day,'zebrol:test-map:renewed:'+day]};}
+function quotaView(day,globalUsed,userUsed,renewalsUsed=0,renewalsCompleted=0){
+ if(![globalUsed,userUsed,renewalsUsed,renewalsCompleted].every(n=>Number.isSafeInteger(n)&&n>=0))throw fail(503,'Contagem indisponível.');
+ return {day,globalUsed,userUsed,globalLimit:100,userLimit:100,remaining:Math.max(0,Math.min(100-globalUsed,100-userUsed)),renewalsUsed,renewalsCompleted,renewalLimit:renewalLimit()};
 }
-function quotaView(day,globalUsed,userUsed){
-  if(![globalUsed,userUsed].every(n=>Number.isSafeInteger(n)&&n>=0))throw fail(503,'Contagem de consultas indisponível.');
-  return {day,globalUsed,userUsed,globalLimit:100,userLimit:100,remaining:Math.max(0,Math.min(100-globalUsed,100-userUsed))};
+async function quotaCommand(command){const url=process.env.KV_REST_API_URL,token=process.env.KV_REST_API_TOKEN;if(!url?.startsWith('https://')||!token)throw fail(503,'Limite compartilhado indisponível.');const {data}=await json(url,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(command)});if(data.error)throw fail(503,'Limite indisponível.');return data.result;}
+async function quotaStatus(uid){const {day,keys}=quotaKeys(uid),v=await quotaCommand(['MGET',...keys]);if(!Array.isArray(v)||v.length!==4)throw fail(503,'Contagem indisponível.');return quotaView(day,...v.map(x=>x===null?0:Number(x)));}
+async function renewalCompleted(uid){const {keys}=quotaKeys(uid);await quotaCommand(['EVAL',"local n=redis.call('INCR',KEYS[1]); redis.call('EXPIRE',KEYS[1],172800); return n",1,keys[3]]);}
+async function quota(uid,renewal=false){
+ const {day,keys}=quotaKeys(uid);
+ const script="local a=tonumber(redis.call('GET',KEYS[1]) or '0'); local b=tonumber(redis.call('GET',KEYS[2]) or '0'); local r=tonumber(redis.call('GET',KEYS[3]) or '0'); local s=tonumber(redis.call('GET',KEYS[4]) or '0'); if a>=100 or b>=100 then return {0,a,b,r,s} end; if ARGV[1]=='1' and r>=tonumber(ARGV[2]) then return {2,a,b,r,s} end; redis.call('INCR',KEYS[1]); redis.call('EXPIRE',KEYS[1],172800); redis.call('INCR',KEYS[2]); redis.call('EXPIRE',KEYS[2],172800); if ARGV[1]=='1' then r=redis.call('INCR',KEYS[3]); redis.call('EXPIRE',KEYS[3],172800) end; return {1,a+1,b+1,r,s}";
+ const v=await quotaCommand(['EVAL',script,4,...keys,renewal?'1':'0',String(renewalLimit())]);
+ if(!Array.isArray(v)||v.length!==5||![0,1,2].includes(v[0]))throw fail(503,'Limite indisponível.');const usage=quotaView(day,...v.slice(1));
+ if(v[0]!==1){const next=new Date();next.setUTCHours(24,0,0,0);throw Object.assign(fail(429,v[0]===2?'Limite preventivo diário atingido.':'Limite diário de consultas atingido.'),{usage,renewalLimitReached:v[0]===2,retryAt:next.toISOString()});}return usage;
 }
-async function quotaCommand(command){
-  const url=process.env.KV_REST_API_URL,token=process.env.KV_REST_API_TOKEN;
-  if(!url||!token||!url.startsWith('https://'))throw fail(503,'A consulta aguarda configuração do limite compartilhado.');
-  const {data}=await json(url,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(command)});
-  if(data.error)throw fail(503,'Não foi possível validar o limite de consultas.');return data.result;
-}
-async function quotaStatus(uid){
-  const {day,keys}=quotaKeys(uid),values=await quotaCommand(['MGET',...keys]);
-  if(!Array.isArray(values)||values.length!==2)throw fail(503,'Contagem indisponível.');
-  return quotaView(day,...values.map(v=>v===null?0:Number(v)));
-}
-async function quota(uid){
-  const {day,keys}=quotaKeys(uid);
-  // Reserve atomically immediately before dispatch; shared counters retain their namespace.
-  const script="local a=tonumber(redis.call('GET',KEYS[1]) or '0'); local b=tonumber(redis.call('GET',KEYS[2]) or '0'); if a>=100 or b>=100 then return {0,a,b} end; redis.call('INCR',KEYS[1]); redis.call('EXPIRE',KEYS[1],172800); redis.call('INCR',KEYS[2]); redis.call('EXPIRE',KEYS[2],172800); return {1,a+1,b+1}";
-  const values=await quotaCommand(['EVAL',script,2,...keys]);
-  if(!Array.isArray(values)||values.length!==3||![0,1].includes(values[0]))throw fail(503,'Não foi possível validar o limite de consultas.');
-  const usage=quotaView(day,values[1],values[2]);
-  if(values[0]!==1){
-    const next=new Date();next.setUTCHours(24,0,0,0);
-    throw Object.assign(fail(429,'Limite diário de novas consultas atingido. Nova tentativa após '+next.toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo'})+' (horário de Brasília).'),{retryAt:next.toISOString(),usage});
-  }return usage;
-}
+
 function accepted(row){
   return addresses.municipal(row);
 }
 async function handler(req,res){
-  let cache,locked=false,lookupAttempted=false,usage;
+  let cache,locked=false,lookupAttempted=false,usage,renewal=false,previous,usedPlace,uid;
   res.setHeader('Cache-Control','no-store');
   if(req.method!=='POST'){res.setHeader('Allow','POST');return res.status(405).json({error:'Método não permitido.'});}
   try{
     if(process.env.VERCEL_ENV!=='preview')throw fail(403,'Recurso disponível somente na prévia.');
     const bearer=req.headers.authorization||'';
     if(!bearer.startsWith('Bearer '))throw fail(401,'Entre no Zebrol para testar o mapa.');
-    const token=bearer.slice(7),uid=await authenticate(token);
+    const token=bearer.slice(7);uid=await authenticate(token);
     const body=typeof req.body==='string'?JSON.parse(req.body):req.body||{};
     let member;
     if(body.id!==undefined){
       if(typeof body.id!=='string'||body.id.length>150||body.id.includes('/'))throw fail(400,'Identificador inválido.');
-      const set=await demoSet.load({json,root:ROOT,owner:OWNER,uid,token});
+      const set=demoSet.auto()?{members:[{id:body.id}]}:await demoSet.load({json,root:ROOT,owner:OWNER,uid,token});
       member=set.members.find(x=>x.id===body.id);
       if(!member)throw fail(403,'Cadastro fora do conjunto fictício autorizado.');
     }
     const row=await record(token,member);
-    if(!row)return res.status(200).json({record:null});
+    if(!row){if(member)await locationCache.forget(json,member.id);return res.status(200).json({record:null,removed:!!member});}
     // Always validate current authorization and the unique current record BEFORE reuse.
-    cache=locationCache.create(json,row);
+    cache=locationCache.create(json,row);await cache.invalidateAssociation();
     const cached=await cache.read();
-    if(cached)return res.status(200).json({record:cached});
+    previous=cached;renewal=body.renew===true&&!!cached;
+    if(cached&&(!renewal||cached.cacheState!=='nearExpiry'||cached.renewalRetryAt))return res.status(200).json({record:cached,renewalPending:renewal&&cached.cacheState==='nearExpiry'&&!!cached.renewalRetryAt});
     const retryAt=await cache.readRejected();
     if(retryAt)return res.status(200).json({record:null,rejected:true,retryAt});
-    if(body.cacheOnly===true)return res.status(200).json({record:null,needsLookup:true});
+    if(body.cacheOnly===true)return res.status(200).json({record:null,needsLookup:true,expired:await cache.readExpired()});
     locked=await cache.lock();
     if(!locked)throw fail(503,'A localização já está sendo consultada. Aguarde alguns segundos e reabra o mapa.');
     const completed=await cache.read();
-    if(completed)return res.status(200).json({record:completed});
+    if(completed&&(!renewal||completed.cacheState!=='nearExpiry'||completed.renewalRetryAt))return res.status(200).json({record:completed});
+    if(renewal&&completed)previous=completed;
     const rejectedAfterLock=await cache.readRejected();
     if(rejectedAfterLock)return res.status(200).json({record:null,rejected:true,retryAt:rejectedAfterLock});
+    const save=async result=>{const saved=await cache.write(result);if(renewal){await renewalCompleted(uid).catch(()=>{});usage=await quotaStatus(uid).catch(()=>usage);}return saved;};
     const key=process.env.GOOGLE_GEOCODING_API_KEY;
     if(!key)throw fail(503,'GOOGLE_GEOCODING_API_KEY ainda não está disponível nesta prévia.');
-    usage=await quota(uid);
+    usage=await quota(uid,renewal);
     // Keep existing coordinates, but validate their municipality before displaying.
-    const query=new URLSearchParams(row.point?{latlng:row.point.lat+','+row.point.lng,language:'pt-BR',key}:
+    usedPlace=renewal&&!row.point?await cache.readPlace():null;
+    const query=new URLSearchParams(usedPlace?{place_id:usedPlace,language:'pt-BR',key}:row.point?{latlng:row.point.lat+','+row.point.lng,language:'pt-BR',key}:
       {address:row.address+', Altamira, Pará, Brasil',
       components:'country:BR|administrative_area:PA|locality:Altamira',language:'pt-BR',key});
     lookupAttempted=true;
     const {data}=await json('https://maps.googleapis.com/maps/api/geocode/json?'+query);
+    if(usedPlace&&['ZERO_RESULTS','NOT_FOUND','INVALID_REQUEST'].includes(data.status)){await cache.discardPlace();throw fail(503,'Identificador de local desatualizado; nova avaliação por endereço ficará pendente.');}
     if(data.status==='ZERO_RESULTS')throw fail(422,'O Google não encontrou esse endereço. Nenhuma coordenada foi criada.');
     if(data.status!=='OK')throw fail(503,'O Google não autorizou ou não concluiu a consulta do endereço.');
     const parsed=addresses.parse(row.address);
     const matches=(data.results||[]).filter(result=>addresses.quality(result,parsed));
     if(row.point){
       if(!matches.length)throw fail(422,'As coordenadas existentes não foram confirmadas em Altamira–PA.');
-      return res.status(200).json({usage,lookupAttempted:true,record:await cache.write({id:row.id,inputKey:row.inputKey,point:row.point,source:'existing',approximate:true,
-        note:'Coordenadas do cadastro; endereço e município confirmados. Confira a posição no mapa.'})});
+      return res.status(200).json({lookupAttempted:true,renewed:renewal,record:await save({id:row.id,inputKey:row.inputKey,point:row.point,source:'existing',approximate:true,placeId:matches[0]?.place_id,
+        note:'Coordenadas do cadastro; endereço e município confirmados. Confira a posição no mapa.'}),usage});
     }
+    if(usedPlace&&matches.length!==1){await cache.discardPlace();throw fail(503,'Local do identificador não corresponde ao endereço; nova avaliação pendente.');}
     if(matches.length!==1)throw fail(422,'Endereço ambíguo ou fora de Altamira–PA. Confira o cadastro.');
     const result=matches[0],point=result.geometry?.location;
     if(!point||!Number.isFinite(point.lat)||!Number.isFinite(point.lng)||Math.abs(point.lat)>90||Math.abs(point.lng)>180)throw fail(422,'Localização inválida.');
     const approximate=addresses.quality(result,parsed).approximate;
-    return res.status(200).json({usage,lookupAttempted:true,record:await cache.write({id:row.id,inputKey:row.inputKey,point,source:'google',
-      approximate,note:approximate?'Localização aproximada do endereço':'Endereço localizado pelo Google; confira a posição'})});
+    return res.status(200).json({lookupAttempted:true,renewed:renewal,record:await save({id:row.id,inputKey:row.inputKey,point,source:'google',placeId:result.place_id,
+      approximate,note:approximate?'Localização aproximada do endereço':'Endereço localizado pelo Google; confira a posição'}),usage});
   }catch(error){
+    if(renewal&&previous){const retryAt=locked?await cache.deferRenewal().catch(()=>Date.now()+86400000):Date.now()+60000;const stillValid=previous.expiresAt>Date.now();return res.status(200).json({record:stillValid?{...previous,renewalRetryAt:retryAt}:null,expired:!stillValid,needsLookup:!stillValid,renewalPending:true,lookupAttempted,usage:error.usage||usage,renewalLimitReached:error.renewalLimitReached===true});}
     if(locked&&lookupAttempted&&error.status===422)await cache.writeRejected().catch(()=>{});
     if(error.retryAt)res.setHeader('Retry-After',String(Math.max(1,Math.ceil((Date.parse(error.retryAt)-Date.now())/1000))));
     return res.status(error.status||503).json({error:error.status?error.message:'Não foi possível consultar o teste agora.',lookupAttempted,rejected:lookupAttempted&&error.status===422,usage:error.usage||usage,...(error.retryAt?{retryAt:error.retryAt}:{})});

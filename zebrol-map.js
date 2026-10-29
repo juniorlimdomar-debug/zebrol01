@@ -2,7 +2,7 @@
   'use strict';
   // Google Maps preview: fictional records only; manual public street search, no Firestore or personal-record geocoding.
   const BOUNDS=[[-3.245,-52.245],[-3.175,-52.175]],CENTER=[-3.205,-52.215];
-  const REV='map-info-42';
+  const REV='map-cache-43';
   let assets,activeSession=null;
   const assetUrl=file=>new URL(file+'?v='+REV,document.baseURI).href;
   function asset(tag,file){
@@ -159,7 +159,7 @@
     const stage=element('div','zmap-stage'),canvas=element('div','zmap-canvas'),tools=element('div','zmap-tools'),status=element('p','zmap-status'),statusBody=status;status.setAttribute('role','status');
     const shade=element('div','zmap-shade');shade.hidden=true;stage.append(canvas,shade);
     let disposed=false,following=true,lastPoint=null,selected=null,index=0,tracker,map,observer,stopTest;
-    const testRows=new Map(),testMarkers=[];
+    const testRows=new Map(),testGroups=new Map();
     let diagnostic=null;
     const infoShade=element('div','zmap-shade zmap-info-shade');infoShade.hidden=true;
     const info=element('section','zmap-info'),infoHeader=element('div','zmap-info-header'),infoTitle=element('h2','','INFORMAÇÕES DO MAPA'),infoBody=element('div','zmap-info-body');
@@ -175,8 +175,10 @@
       heading('Resumo dos cadastros');
       for(const [label,key]of [['Total de cadastros fictícios','total'],['Com endereço utilizável','usable'],['Sem endereço utilizável','unusable'],['Localizados','located'],['Aguardando localização','pending'],['Com erro ou endereço rejeitado','error']])metric(label,c[key]);
       if(c.removed)metric('Cadastros excluídos',c.removed);if(c.loading)metric('Aguardando dados',c.loading);
+      heading('Estado do cache');
+      for(const [label,key]of [['Coordenadas válidas','cacheValid'],['Próximas do vencimento','cacheNearExpiry'],['Coordenadas expiradas','cacheExpired'],['Renovações pendentes','renewalPending']])metric(label,c[key]);
       heading('Consultas de geocodificação');
-      if(c.usage){metric('Consultas hoje — usuário',c.usage.userUsed);metric('Limite diário — usuário',c.usage.userLimit);metric('Consultas hoje — global',c.usage.globalUsed);metric('Limite diário — global',c.usage.globalLimit);metric('Consultas restantes',c.usage.remaining);}
+      if(c.usage){metric('Consultas hoje — usuário',c.usage.userUsed);metric('Limite diário — usuário',c.usage.userLimit);metric('Consultas hoje — global',c.usage.globalUsed);metric('Limite diário — global',c.usage.globalLimit);metric('Consultas restantes',c.usage.remaining);metric('Renovações preventivas concluídas hoje',c.usage.renewalsCompleted);metric('Tentativas preventivas hoje',c.usage.renewalsUsed);metric('Limite preventivo diário',c.usage.renewalLimit);}
       else infoBody.append(element('p','','Contagem diária ainda indisponível.'));
       metric('Recuperadas do cache nesta abertura',c.cacheRecovered);metric('Encontradas agora nesta abertura',c.foundNow);
       infoBody.append(element('p','zmap-info-note','Consumo de localização automática do mapa; dia UTC. Recuperar cache não consome geocodificação.'));
@@ -241,11 +243,15 @@
       if(watchTestRecord)stopTest=watchTestRecord({signal,onChange:(row,id)=>{
         if(disposed)return;
         id=id||row?.id;
-        if(id)testRows.delete(id);else testRows.clear();
+        const pointKey=r=>{const p=r&&point(r);return p?p.latitude.toFixed(6)+','+p.longitude.toFixed(6):null;};
+        const dirty=new Set();if(id){dirty.add(pointKey(testRows.get(id)));testRows.delete(id);}else{for(const r of testRows.values())dirty.add(pointKey(r));testRows.clear();}
         if(selected?.rows.some(item=>item.id===id))closeCard();
-        if(row?.testRecord&&point(row))testRows.set(row.id,row);
-        for(const marker of testMarkers)marker.remove();testMarkers.length=0;
-        for(const g of group([...testRows.values()],point,true))testMarkers.push(map.marker(g.point,g.rows.length,()=>{selected=g;index=0;drawCard();}));
+        if(row?.testRecord&&point(row)){testRows.set(row.id,row);dirty.add(pointKey(row));}
+        for(const key of dirty){if(!key)continue;const rows=[...testRows.values()].filter(r=>pointKey(r)===key),existing=testGroups.get(key);
+          if(existing&&existing.rows.length===rows.length){existing.rows.splice(0,existing.rows.length,...rows);continue;}
+          existing?.marker.remove();testGroups.delete(key);if(!rows.length)continue;
+          const g={point:point(rows[0]),rows};g.marker=map.marker(g.point,rows.length,()=>{selected=g;index=0;drawCard();});testGroups.set(key,g);
+        }
       },onStatus:(text,counts)=>{if(!disposed){if(counts){diagnostic=counts;renderInfo();}else statusBody.textContent=text;}},onError:error=>{if(!disposed&&error.name!=='AbortError')statusBody.textContent=error.message;}});
       tracker=gpsTracker({geo:navigator.geolocation,point,isVisible:()=>!disposed&&document.visibilityState==='visible',onStatus:text=>{statusBody.textContent=text;gps.setAttribute('aria-pressed','false');},onPoint:p=>{lastPoint=p;map.position(p,following);gps.setAttribute('aria-pressed',String(following));statusBody.textContent='Sua posição · precisão aproximada de '+Math.round(p.accuracy)+' m';}});
       document.addEventListener('visibilitychange',visibility);root.addEventListener('pagehide',pagehide);root.addEventListener('pageshow',pageshow);document.addEventListener('keydown',keys,true);
