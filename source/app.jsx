@@ -584,6 +584,66 @@ function ServiceInformation({user}) {
     {open&&ReactDOM.createPortal(<ServicePanel user={user} rows={rows} loadError={error} onClose={()=>setOpen(false)}/>,document.body)}</>;
 }
 
+
+let mapDemoModule;
+function loadMapDemo(){
+  if(window.ZebrolMapPhase1)return Promise.resolve(window.ZebrolMapPhase1);
+  if(!mapDemoModule)mapDemoModule=new Promise((resolve,reject)=>{
+    const script=document.createElement('script');script.src='zebrol-map.js?v=map-demo-44';
+    const timer=setTimeout(()=>fail(),15000);
+    function fail(){clearTimeout(timer);script.remove();mapDemoModule=null;reject(new Error('Não foi possível carregar o mapa. Confira a conexão e tente novamente.'));}
+    script.onerror=fail;script.onload=()=>{clearTimeout(timer);if(window.ZebrolMapPhase1)resolve(window.ZebrolMapPhase1);else fail();};document.head.appendChild(script);
+  });
+  return mapDemoModule;
+}
+function MapDemoButton({user}){
+  const [loading,setLoading]=useState(false),[error,setError]=useState('');
+  const button=useRef(null),operation=useRef(null);
+  const watchTestRecord=({signal,onChange,onError,onStatus})=>{
+    let stopped=false,unsubscribe;
+    const controller=new AbortController();
+    const stop=()=>{if(stopped)return;stopped=true;controller.abort();unsubscribe?.();signal?.removeEventListener('abort',stop);};
+    signal?.addEventListener('abort',stop,{once:true});if(signal?.aborted)stop();
+    const request=async(url,body,requestSignal)=>{
+      const account=auth.currentUser;
+      if(!account||account.uid!==user.authUid)throw new Error('Sessão alterada. Reabra o mapa.');
+      if(!navigator.onLine)throw new Error('O mapa de demonstração precisa de internet.');
+      const token=await account.getIdToken();
+      const response=await fetch(url,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store',signal:requestSignal});
+      const payload=await response.json();
+      if(!response.ok)throw Object.assign(new Error(payload.error||'Não foi possível consultar o conjunto fictício.'),{status:response.status,lookupAttempted:payload.lookupAttempted===true,rejected:payload.rejected===true,usage:payload.usage});
+      if(auth.currentUser?.uid!==account.uid)throw new Error('Sessão alterada.');
+      return payload;
+    };
+    (async()=>{
+      try{
+        const set=await request('/api/map-demo-set',{},controller.signal);if(stopped)return;
+        if(!Array.isArray(set.ids)||set.ids.length>300||new Set(set.ids).size!==set.ids.length)throw new Error('Conjunto inválido.');
+        unsubscribe=window.ZebrolMapDemoRecords.watch({ids:set.ids,signal:controller.signal,
+          subscribeAll:set.auto?((next,error)=>db.collection('users').doc(dataOwner(user.uid)).collection('items').limit(301).onSnapshot({includeMetadataChanges:true},next,error)):undefined,
+          subscribe:(ids,next,error)=>db.collection('users').doc(dataOwner(user.uid)).collection('items')
+            .where(firebase.firestore.FieldPath.documentId(),'in',ids).onSnapshot({includeMetadataChanges:true},next,error),
+          requestBatch:(ids,signal)=>request('/api/map-locations',{ids},signal),
+          request:(body,signal)=>request('/api/map-test-record',body,signal),parse:window.ZebrolMapAddress.parse,point:ZebrolLocation.point,
+          loadImage:item=>loadThumbnail(user.uid,item),onChange,onError,onStatus});
+      }catch(e){if(!stopped&&e.name!=='AbortError')onError(e);}
+    })();
+    return stop;
+  };
+  useEffect(()=>()=>{operation.current?.abort();},[]);
+  const cancel=()=>{operation.current?.abort();operation.current=null;setLoading(false);setError('');};
+  const open=async()=>{
+    if(operation.current)return;
+    const controller=new AbortController();operation.current=controller;setLoading(true);setError('');
+    try{const module=await loadMapDemo();if(controller.signal.aborted)return;await module.open({launcher:button.current,point:ZebrolLocation.point,signal:controller.signal,watchTestRecord,onClose:()=>{controller.abort();if(operation.current===controller)operation.current=null;}});}
+    catch(e){if(!controller.signal.aborted){setError(e.message);operation.current=null;}}
+    finally{if(!controller.signal.aborted)setLoading(false);}
+  };
+  return <><button ref={button} type="button" aria-label="Abrir mapa demonstrativo" onClick={open} style={{position:'absolute',left:'calc((100% - 16px) / 6 - 40px)',top:'50%',transform:'translate(-50%, -50%)',width:32,minHeight:44,padding:0}} className="text-2xl"><img src="map-pin.png" alt="" aria-hidden="true" width="32" height="32" style={{display:'inline',verticalAlign:'middle'}} /></button>
+    {(loading||error)&&ReactDOM.createPortal(<div className="mobile-overlay bg-black bg-opacity-80" style={{zIndex:110}}><div role="dialog" aria-modal="true" aria-label="Carregar mapa" className="mobile-panel bg-gray-900 rounded max-w-sm p-4 gap-3"><p role={error?'alert':'status'}>{error||'Carregando mapa demonstrativo…'}</p><button type="button" onClick={cancel} className="text-red-400">FECHAR</button></div></div>,document.body)}
+  </>;
+}
+
 function ServicePanel({user,rows,loadError,onClose}) {
   const [draft,setDraft]=useState(null);
   const [removing,setRemoving]=useState(null);
@@ -1320,7 +1380,7 @@ function App() {
       )}
 
       <section aria-labelledby="alerta-geral-heading" className="desktop-catalog mx-auto space-y-4">
-        <div className="relative w-full"><h2 id="alerta-geral-heading" className="text-xl font-bold text-center">ALERTA GERAL</h2><ServiceInformation key={user.uid} user={user} /><Notifications key={user.uid+'~notifications'} user={user} items={items} onOpen={openDetails} onOpenGeneral={()=>setShowGeneral(true)} /></div>
+        <div className="relative w-full"><h2 id="alerta-geral-heading" className="text-xl font-bold text-center">ALERTA GERAL</h2><ServiceInformation key={user.uid} user={user} /><MapDemoButton user={user} key={user.authUid+'~map-demo'} /><Notifications key={user.uid+'~notifications'} user={user} items={items} onOpen={openDetails} onOpenGeneral={()=>setShowGeneral(true)} /></div>
         {!items.some(item => item.alertaGeral === true) && <p className="text-gray-400">Nenhuma pessoa em alerta geral</p>}
       <div className="desktop-catalog-grid grid gap-2 mx-auto">
         <GeneralVehiclesPreview user={user} search={search} onOpen={()=>setShowGeneral(true)} />
