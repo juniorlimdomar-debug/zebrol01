@@ -153,9 +153,10 @@ async function handler(req,res){
       return res.status(200).json({lookupAttempted:true,renewed:renewal,record:await save({id:row.id,inputKey:row.inputKey,point:row.point,source:'existing',approximate:true,placeId:matches[0]?.place_id,
         note:'Coordenadas do cadastro; endereço e município confirmados. Confira a posição no mapa.'}),usage});
     }
-    if(usedPlace&&matches.length!==1){await cache.discardPlace();throw fail(503,'Local do identificador não corresponde ao endereço; nova avaliação pendente.');}
-    if(matches.length!==1)throw fail(422,'Endereço ambíguo ou fora de Altamira–PA. Confira o cadastro.');
-    const result=matches[0],point=result.geometry?.location;
+    const result=addresses.select(data.results||[],parsed);
+    if(usedPlace&&!result){await cache.discardPlace();throw fail(503,'Local do identificador não corresponde ao endereço; nova avaliação pendente.');}
+    if(!result)throw fail(422,'Endereço ambíguo ou fora de Altamira–PA. Confira o cadastro.');
+    const point=result.geometry?.location;
     if(!point||!Number.isFinite(point.lat)||!Number.isFinite(point.lng)||Math.abs(point.lat)>90||Math.abs(point.lng)>180)throw fail(422,'Localização inválida.');
     const approximate=addresses.quality(result,parsed).approximate;
     return res.status(200).json({lookupAttempted:true,renewed:renewal,record:await save({id:row.id,inputKey:row.inputKey,point,source:'google',placeId:result.place_id,
