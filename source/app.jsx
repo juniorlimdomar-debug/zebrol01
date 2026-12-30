@@ -373,9 +373,10 @@ function AccessWatermark({ user }) {
   const name = String(user.name || ('Acesso ' + user.authUid.slice(-8))).trim().slice(0,60);
   const escapeXml = value => value.replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[char]));
   const lines = Array.from(name).reduce((all,char,index) => {
-    const line = Math.floor(index / 30); all[line] = (all[line] || '') + char; return all;
+    const line = Math.floor(index / 16); all[line] = (all[line] || '') + char; return all;
   }, []);
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="135" viewBox="0 0 240 135"><g transform="rotate(-25 120 67)" text-anchor="middle" font-family="Arial,sans-serif" font-size="11" font-weight="600" fill="white" stroke="black" stroke-width="0.6" paint-order="stroke" opacity="0.16">${lines.map((line,i)=>`<text x="120" y="${67+i*14}">${escapeXml(line)}</text>`).join('')}</g></svg>`;
+  const height = 100 + Math.max(0,lines.length-2)*12;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="${height}" viewBox="0 0 180 ${height}"><g transform="rotate(-25 90 ${height/2})" text-anchor="middle" font-family="Arial,sans-serif" font-size="11" font-weight="600" fill="white" stroke="black" stroke-width="0.6" paint-order="stroke" opacity="0.22">${lines.map((line,i)=>`<text x="90" y="${height/2+4+(i-(lines.length-1)/2)*14}">${escapeXml(line)}</text>`).join('')}</g></svg>`;
   return ReactDOM.createPortal(<div aria-hidden="true" style={{position:'fixed',inset:0,zIndex:2147483647,pointerEvents:'none',userSelect:'none',backgroundImage:`url("data:image/svg+xml,${encodeURIComponent(svg)}")`,backgroundRepeat:'repeat'}} />,document.body);
 }
 
