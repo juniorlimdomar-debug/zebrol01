@@ -823,6 +823,45 @@ function DocumentReader({source,onClose,onResult}) {
 }
 
 
+function parsePersonPaste(text){
+  const lines=text.replace(/\r\n?/g,'\n').trim().split('\n').map(s=>s.trim());
+  if(lines.filter(Boolean).length<2)return null;
+  const fields={},warnings=[],seen=new Set();
+  const aliases={nome:'name','nome completo':'name',cpf:'cpf',dn:'birth',nasc:'birth',nascimento:'birth','data de nascimento':'birth',mae:'mother','nome da mae':'mother',genitora:'mother',end:'address',endereco:'address',residencia:'address',obs:'description',observacao:'description',descricao:'description',historico:'description',vulgo:'vulgo',faccao:'faction',infopem:'infopem'};
+  const norm=s=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[.*]/g,'').trim();
+  const street=/^(?:rua|r|travessa|trav|tv|trv|t|avenida|av|alameda|al|rodovia|rod|estrada|est|passagem|pass|viela|beco|quadra|bairro|ramal|conjunto)(?:\.\s*|\s+)\S/i;
+  const name=s=>/^[\p{L}’'-]+(?:\s+[\p{L}’'-]+)+$/u.test(s)&&!street.test(s);
+  const date=/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/;
+  let tail=false,recognized=false,unread=false;
+  for(let i=0;i<lines.length;i++){
+    let value=lines[i];
+    const label=value.match(/^([^:]{1,25}?)\s*(?::|\s+-\s+)\s*(.*)$/);
+    let key=label&&Object.hasOwn(aliases,norm(label[1]))?aliases[norm(label[1])]:null;
+    if(tail&&!key){fields.description=((fields.description||'')+'\n'+value).trimStart();continue;}
+    if(!value)continue;
+    if(key){recognized=true;value=label[2].replace(/^\*\s*/,'').trim();if(!value){tail=key==='description';continue;}}
+    else if(street.test(value))key='address';
+    else if(date.test(value))key='birth';
+    else if(/^[\d.\s/-]+$/.test(value))key='cpf';
+    else if(i===0&&name(value))key='name';
+    else if(fields.name&&(seen.has('birth')||seen.has('cpf'))&&!seen.has('mother')&&name(value)&&lines.slice(i+1).some(v=>street.test(v)))key='mother';
+    else{unread=true;continue;}
+    if(key!=='name')recognized=true;
+    if(seen.has(key)){delete fields[key];warnings.push('Há campos repetidos. Confira o texto original.');continue;}
+    seen.add(key);
+    if(key==='cpf'&&(!/^[\d.\s-]+$/.test(value)||value.replace(/\D/g,'').length!==11)){warnings.push('Confira o CPF. São necessários 11 dígitos.');continue;}
+    if(key==='birth'){
+      const [,d,m,y]=value.match(date)||[],dt=new Date(+y,+m-1,+d);
+      if(!y||dt.getDate()!==+d||dt.getMonth()!==+m-1||dt.getFullYear()!==+y||dt>Date.now()){warnings.push('Confira a data de nascimento.');continue;}
+    }
+    fields[key]=value;
+    tail=key==='address'||key==='description';
+  }
+  if(!recognized)return null;
+  if(unread)warnings.push('Algumas linhas não foram identificadas.');
+  return {fields,warnings};
+}
+
 function App() {
   const [user, setUser] = useState(null);
   const [accessStatus,setAccessStatus] = useState('checking');
@@ -1000,6 +1039,20 @@ function App() {
   const documentInput=useRef(null),mainPhotoInput=useRef(null);
   const closeDocument=()=>{setOcrOpen(false);setOcrSource(null);};
   useEffect(()=>{setOcrOpen(false);setOcrSource(null);setOcrMessage('');},[showForm,editingId,formType,user]);
+  const pastePerson=e=>{
+    const result=parsePersonPaste(e.clipboardData?.getData('text/plain')||'');
+    if(!result)return;
+    e.preventDefault();
+    if(savingLock.current)return;
+    const labels={name:'Nome',cpf:'CPF',birth:'Nascimento',mother:'Nome da mãe',address:'Endereço',description:'Descrição',vulgo:'Vulgo',faction:'Facção',infopem:'Infopem'};
+    const updates=Object.entries(result.fields).filter(([k,v])=>v&&v!==form[k]);
+    const conflicts=updates.filter(([k])=>String(form[k]||'').trim()).map(([k])=>k);
+    const replace=conflicts.length&&window.confirm('Substituir os campos já preenchidos? '+conflicts.map(k=>labels[k]).join(', ')+'. Cancelar mantém esses campos e preenche apenas os vazios.');
+    const patch=Object.fromEntries(updates.filter(([k])=>replace||!conflicts.includes(k)));
+    if(patch.address){locationSequence.current++;locationLock.current=false;setLocating(false);setLocationMessage('');}
+    setForm(current=>({... (patch.address?ZebrolLocation.editAddress(current,patch.address):current),...patch}));
+    setOcrMessage([...result.warnings,'Confira os dados antes de salvar.'].join(' '));
+  };
   const receiveDocument = fields => {
     fields={...fields};
     if(!fields.mother&&fields._motherCandidate&&window.confirm('A leitura encontrou na filiação o nome '+fields._motherCandidate+'. Confirma que este é o nome da mãe? Cancelar mantém o campo atual.'))fields.mother=fields._motherCandidate;
@@ -1683,7 +1736,7 @@ function App() {
               </div>}
               <p className="text-xs text-gray-400">{vehicleForm.ownerId ? 'Proprietário vinculado ao cadastro selecionado.' : 'Sem seleção, o nome será salvo sem vínculo.'}</p>
             </> : <>
-            <input className="w-full bg-gray-800 p-2 rounded" name="name" placeholder="Nome" value={form.name} onChange={handleChange} />
+            <input className="w-full bg-gray-800 p-2 rounded" name="name" onPaste={pastePerson} placeholder="Nome" value={form.name} onChange={handleChange} />
             <input className="w-full bg-gray-800 p-2 rounded" name="vulgo" placeholder="Vulgo" value={form.vulgo} onChange={handleChange} />
             <input className="w-full bg-gray-800 p-2 rounded" name="faction" placeholder="Facção" value={form.faction} onChange={handleChange} />
             <div className="relative">
