@@ -36,8 +36,23 @@
       if(candidate.type==='vehicle')return null;
       const rev=baseline===null?revision(await control().get({source:'server'})):baseline;
       if(!scan||scan.revision!==rev){
-        const snap=await collection().get({source:'server'});
-        scan={revision:rev,rows:snap.docs.map(d=>identityRow(d.data(),d.id))};
+        const previous=scan;
+        let next;
+        if(previous && rev>previous.revision && rev-previous.revision<=50){
+          const delta=await collection().where('_dedupRevision','>',previous.revision).get({source:'server'});
+          const versions=new Set(delta.docs.map(d=>d.data()._dedupRevision));
+          // Missing revisions may mean repeated edits, deletion or a concurrent save.
+          if(Array.from({length:rev-previous.revision},(_,i)=>previous.revision+i+1).every(v=>versions.has(v))){
+            const rows=new Map(previous.rows.map(row=>[row.id,row]));
+            for(const d of delta.docs)rows.set(d.id,identityRow(d.data(),d.id));
+            next=[...rows.values()];
+          }
+        }
+        if(!next){
+          const snap=await collection().get({source:'server'});
+          next=snap.docs.map(d=>identityRow(d.data(),d.id));
+        }
+        scan={revision:rev,rows:next};
       }
       let duplicate=findDuplicate(candidate,scan.rows,ignoreId,confirmedNames);
       if(duplicate){

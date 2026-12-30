@@ -430,21 +430,38 @@ function searchWords(query) {
 }
 function matchesSearch(text,words) { return words.every(word=>text.includes(word)); }
 
+const generalFeeds=new Map();
+function watchGeneral(uid,receive,fail){
+  let feed=generalFeeds.get(uid);
+  if(!feed){
+    feed={listeners:new Set(),rows:null};
+    generalFeeds.set(uid,feed);
+    const key=uid+'~general';
+    offline.getList(key).then(rows=>{
+      if(!feed.rows){feed.cached=[...rows].sort(compareGeneralVehicles);for(const l of feed.listeners)l.receive(feed.cached,true);}
+    }).catch(()=>{});
+    feed.stop=generalVehicles.collection().onSnapshot({includeMetadataChanges:true},snap=>{
+      if(snap.metadata.hasPendingWrites||snap.metadata.fromCache)return;
+      feed.rows=snap.docs.map(doc=>({...doc.data(),id:doc.id})).sort(compareGeneralVehicles);
+      offline.putList(key,feed.rows).catch(()=>{});
+      for(const l of feed.listeners)l.receive(feed.rows,false);
+    },()=>{feed.failed=true;for(const l of feed.listeners)l.fail();});
+  }
+  const listener={receive,fail};feed.listeners.add(listener);
+  if(feed.rows||feed.cached)receive(feed.rows||feed.cached,!feed.rows);
+  if(feed.failed)fail();
+  return ()=>{feed.listeners.delete(listener);if(!feed.listeners.size){feed.stop();generalFeeds.delete(uid);}};
+}
 function GeneralVehiclesPreview({user,search,onOpen}) {
   const [rows,setRows]=useState([]);
   const [loading,setLoading]=useState(true);
   useEffect(()=>{
-    let active=true,serverArrived=false;
-    const key=user.uid+'~general';
-    offline.getList(key).then(data=>{if(active&&!serverArrived){setRows([...data].sort(compareGeneralVehicles));if(!navigator.onLine)setLoading(false);}}).catch(()=>{});
-    const unsub=generalVehicles.collection().onSnapshot({includeMetadataChanges:true},snap=>{
-      if(!active || snap.metadata.hasPendingWrites || snap.metadata.fromCache)return;
-      serverArrived=true;
-      const data=snap.docs.map(doc=>({...doc.data(),id:doc.id})).sort(compareGeneralVehicles);
-      setRows(data);setLoading(false);offline.putList(key,data).catch(()=>{});
-    },()=>{if(active)setLoading(false);});
-    const disconnected=()=>{if(active)setLoading(false);};window.addEventListener('offline',disconnected);
-    return()=>{active=false;unsub();window.removeEventListener('offline',disconnected);};
+    const disconnected=()=>setLoading(false);
+    window.addEventListener('offline',disconnected);
+    const stop=watchGeneral(user.uid,(data,cached)=>{
+      setRows(data);if(!cached||!navigator.onLine)setLoading(false);
+    },()=>{setLoading(false);});
+    return()=>{stop();window.removeEventListener('offline',disconnected);};
   },[user.uid]);
   const indexed=useMemo(()=>rows.map(row=>({row,text:searchText(row,true)})),[rows]);
   const words=useMemo(()=>searchWords(search),[search]);
@@ -474,18 +491,12 @@ function GeneralVehiclesPanel({user,onClose}) {
   const [saving,setSaving]=useState(false);
   const busy=useRef(false);
   useEffect(()=>{
-    let active=true,serverArrived=false;
-    const key=user.uid+'~general';
-    offline.getList(key).then(data=>{if(active&&!serverArrived){setRows([...data].sort(compareGeneralVehicles));if(!navigator.onLine)setLoading(false);}}).catch(()=>{});
-    const unsub=generalVehicles.collection().onSnapshot({includeMetadataChanges:true},snap=>{
-      if(!active || snap.metadata.hasPendingWrites || snap.metadata.fromCache)return;
-      serverArrived=true;
-      const data=snap.docs.map(doc=>({...doc.data(),id:doc.id})).sort(compareGeneralVehicles);
-      setRows(data);setLoading(false);setError('');
-      offline.putList(key,data).catch(()=>{});
-    },()=>{if(active){setLoading(false);setError('Não foi possível atualizar a lista. Confira sua conexão e as regras do Firebase.');}});
-    const disconnected=()=>{if(active)setLoading(false);};window.addEventListener('offline',disconnected);
-    return()=>{active=false;unsub();window.removeEventListener('offline',disconnected);};
+    const disconnected=()=>setLoading(false);
+    window.addEventListener('offline',disconnected);
+    const stop=watchGeneral(user.uid,(data,cached)=>{
+      setRows(data);if(!cached||!navigator.onLine)setLoading(false);if(!cached)setError('');
+    },()=>{setLoading(false);setError('Não foi possível atualizar a lista. Confira sua conexão e as regras do Firebase.');});
+    return()=>{stop();window.removeEventListener('offline',disconnected);};
   },[user.uid]);
   useEffect(()=>{
     const previous=document.body.style.overflow;document.body.style.overflow='hidden';
@@ -705,7 +716,23 @@ function ServicePanel({user,rows,loadError,onClose}) {
 
 
 function Notifications({user,items,onOpen,onOpenGeneral}) {
+  const [older,setOlder]=useState([]),[more,setMore]=useState(false),[loadingMore,setLoadingMore]=useState(false);
+  const cursor=useRef(null),pageRequest=useRef(0);
+  async function loadOlder(){
+    if(!cursor.current||loadingMore)return;
+    const request=++pageRequest.current;
+    setLoadingMore(true);
+    try{
+      const page=await notifications.collection().orderBy('createdAt','desc').startAfter(cursor.current).limit(100).get({source:'server'});
+      if(pageRequest.current!==request)return;
+      setOlder(previous=>[...previous,...page.docs.map(d=>({...d.data(),id:d.id}))]);
+      cursor.current=page.docs.at(-1);setMore(page.docs.length===100);setError('');
+    }catch(_){if(pageRequest.current===request)setError('Não foi possível consultar as notificações anteriores.');}
+    finally{if(pageRequest.current===request)setLoadingMore(false);}
+  }
+
   const [open,setOpen]=useState(false),[rows,setRows]=useState([]),[cleared,setCleared]=useState(0),[error,setError]=useState(''),[busy,setBusy]=useState(false),[confirm,setConfirm]=useState(false);
+  
   const lock=useRef(false);
   const millis=value=>value?.toMillis?value.toMillis():value?.seconds*1000+(value?.nanoseconds||0)/1000000||0;
   useEffect(()=>{
@@ -714,7 +741,9 @@ function Notifications({user,items,onOpen,onOpenGeneral}) {
     offline.getList(key+'~cleared').then(data=>{if(active&&!stateReceived)setCleared(data[0]?.value||0);}).catch(()=>{});
     const unsub=notifications.collection().orderBy('createdAt','desc').limit(100).onSnapshot({includeMetadataChanges:true},snap=>{
       if(!active||snap.metadata.hasPendingWrites||snap.metadata.fromCache)return;
-      received=true;const data=snap.docs.map(doc=>({...doc.data(),id:doc.id}));setRows(data);setError('');offline.putList(key,data).catch(()=>{});
+      received=true;const data=snap.docs.map(doc=>({...doc.data(),id:doc.id}));
+      pageRequest.current++;setOlder([]);setLoadingMore(false);cursor.current=snap.docs.at(-1);setMore(data.length===100);
+      setRows(data);setError('');offline.putList(key,data).catch(()=>{});
     },()=>{if(active)setError('Não foi possível atualizar as notificações. Confira a conexão e as permissões.');});
     const stop=notifications.state(user.authUid).onSnapshot({includeMetadataChanges:true},snap=>{
       if(!active||snap.metadata.hasPendingWrites||snap.metadata.fromCache)return;
@@ -723,7 +752,7 @@ function Notifications({user,items,onOpen,onOpenGeneral}) {
     return()=>{active=false;unsub();stop();};
   },[user.uid,user.authUid]);
   useEffect(()=>{if(!open)return;const previous=document.body.style.overflow;document.body.style.overflow='hidden';return()=>{document.body.style.overflow=previous;};},[open]);
-  const visible=rows.filter(row=>millis(row.createdAt)>cleared);
+  const visible=[...new Map([...rows,...older].map(r=>[r.id,r])).values()].filter(row=>millis(row.createdAt)>cleared);
   const clear=async()=>{
     if(lock.current)return;
     if(!navigator.onLine){setError('Conecte à internet para limpar a lista.');return;}
@@ -739,6 +768,7 @@ function Notifications({user,items,onOpen,onOpenGeneral}) {
         {error&&<p role="alert" className="text-red-300 text-sm">{error}</p>}
         {!visible.length&&<p className="text-gray-400 text-sm">Nenhuma notificação.</p>}
         {visible.map(row=><div key={row.id} className="py-2 text-xs sm:text-sm" style={{borderBottom:'1px solid rgba(156,163,175,0.10)',overflowWrap:'anywhere'}}>{notifications.label(row)}: {row.action==='deleted'?<span>{row.name}</span>:<button onClick={()=>select(row)} className="text-blue-400 text-left">{row.name}</button>}</div>)}
+        {more&&visible.length===rows.length+older.length&&navigator.onLine&&<button type="button" className="text-blue-400 text-sm" disabled={loadingMore} onClick={loadOlder}>Ver mais notificações</button>}
         <div className="flex justify-center border-t border-gray-800 pt-2"><button disabled={busy||!visible.length} onClick={()=>setConfirm(true)} aria-label="Limpar minhas notificações" className="px-3 text-red-400 text-2xl disabled:opacity-50">🗑️</button></div>
       </div>
         {confirm&&<div role="alertdialog" aria-label="Confirmar limpeza das notificações" style={{flexShrink:0,maxHeight:"50%",overflowY:"auto"}} className="bg-gray-800 p-3 rounded space-y-3"><p>Limpar suas notificações? Os cadastros serão preservados.</p><div className="flex gap-2"><button disabled={busy} onClick={()=>setConfirm(false)} className="flex-1 bg-gray-700 p-2 rounded">CANCELAR</button><button disabled={busy} onClick={clear} className="flex-1 bg-red-600 p-2 rounded">LIMPAR</button></div></div>}
@@ -1116,7 +1146,7 @@ function App() {
     if (!user) return;
     let active = true;
     let generation = 0;
-    let serverRows=null;
+    let serverRows=null,needsFull=true;
     const uid = user.uid;
     const refresh = async () => {
       const ownGeneration = ++generation;
@@ -1132,21 +1162,41 @@ function App() {
     window.addEventListener('online',reconnect);
     const visible = () => { if(document.visibilityState === 'visible') reconnect(); };
     document.addEventListener('visibilitychange',visible);
-    const timer = setInterval(() => { if(document.visibilityState === 'visible') syncPending(uid); },15000);
+    let timer,checkId=0;
+    async function scheduleSync(){
+      const id=++checkId;
+      clearTimeout(timer);
+      if(!active||!navigator.onLine||document.visibilityState!=='visible')return;
+      let delay=15000;
+      try{
+        const [people,photos]=await Promise.all([offline.getPending(uid),secondPhotos.pending(uid)]);
+        const due=[...people,...photos].filter(r=>!r.blocked&&!r.duplicateId);
+        if(!due.length)return;
+        delay=Math.max(delay,Math.min(...due.map(r=>r.nextAt||0))-Date.now());
+      }catch(_){}
+      if(active&&id===checkId)timer=setTimeout(async()=>{if(active&&document.visibilityState==='visible')await syncPending(uid);if(active&&id===checkId)scheduleSync();},delay);
+    }
+    offlineChanges.addEventListener('change',scheduleSync);
+    window.addEventListener('online',scheduleSync);
+    document.addEventListener('visibilitychange',scheduleSync);
+    scheduleSync();
     refresh();
     syncPending(uid);
     const unsubscribe = db.collection('users').doc(dataOwner(uid)).collection('items')
       .onSnapshot({ includeMetadataChanges: true }, async snap => {
-        if (!active || snap.metadata.fromCache || snap.metadata.hasPendingWrites) return;
+        if (!active) return;
+        if(snap.metadata.fromCache||snap.metadata.hasPendingWrites){serverRows=null;needsFull=true;return;}
         const changes=snap.docChanges?snap.docChanges():null;
         if(serverRows && changes?.length===0)return;
         if(!serverRows||!changes)serverRows=new Map(snap.docs.map(d=>[d.id,{...d.data(),id:d.id}]));
         else for(const change of changes){if(change.type==='removed')serverRows.delete(change.doc.id);else serverRows.set(change.doc.id,{...change.doc.data(),id:change.doc.id});}
         const rows=[...serverRows.values()];
         try {
-          await offline.putList(uid,rows);
+          await offline.saveRecords(uid,rows,needsFull?null:changes);
+          needsFull=false;
           if(active) { setListError(''); await refresh(); }
         } catch (_) {
+          needsFull=true;
           if(active) { setItems(rows); setListError('Sem espaço local. Libere espaço antes de cadastrar offline.'); }
         }
       }, error => {
@@ -1155,7 +1205,10 @@ function App() {
     return () => {
       active = false;
       unsubscribe();
-      clearInterval(timer);
+      clearTimeout(timer);
+      offlineChanges.removeEventListener('change',scheduleSync);
+      window.removeEventListener('online',scheduleSync);
+      document.removeEventListener('visibilitychange',scheduleSync);
       offlineChanges.removeEventListener('change',refresh);
       window.removeEventListener('online',reconnect);
       document.removeEventListener('visibilitychange',visible);

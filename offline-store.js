@@ -43,11 +43,43 @@
   const thumbKey = (uid, id, version) => keyFor(uid, id) + ':' + (version || 'legacy');
   function getList(uid) {
     return transact(['lists'], 'readonly', (tx, done) => {
-      tx.objectStore('lists').get(uid).onsuccess = e => done(e.target.result?.items || []);
+      const store=tx.objectStore('lists');
+      store.get(uid).onsuccess=e=>{
+        const base=e.target.result;
+        if(!base?.split){done(base?.items||[]);return;}
+        const values=store.getAll(IDBKeyRange.bound([uid],[uid,[]]));
+        values.onsuccess=()=>{
+          const rows=new Map(values.result.map(r=>[r.item.id,r.item]));
+          done(base.ids.map(id=>rows.get(id)).filter(Boolean));
+        };
+      };
     });
   }
   function putList(uid, items) {
     return transact(['lists'], 'readwrite', tx => tx.objectStore('lists').put({ uid, items: items.map(clean) }));
+  }
+  // Separate keys in the existing store. The first server snapshot replaces the legacy list atomically.
+  function saveRecords(uid,rows,changes){
+    return transact(['lists'],'readwrite',tx=>{
+      const store=tx.objectStore('lists');
+      if(!changes){
+        store.delete(IDBKeyRange.bound([uid],[uid,[]]));
+        for(const row of rows)store.put({uid:[uid,row.id],item:clean(row)});
+        store.put({uid,split:true,ids:rows.map(row=>row.id)});
+        return;
+      }
+      store.get(uid).onsuccess=e=>{
+        const base=e.target.result;
+        if(!base?.split){tx.abort();return;}
+        const ids=new Set(base.ids);
+        for(const change of changes){
+          const id=change.doc.id;
+          if(change.type==='removed'){ids.delete(id);store.delete([uid,id]);}
+          else{ids.add(id);store.put({uid:[uid,id],item:clean({...change.doc.data(),id})});}
+        }
+        if(changes.some(c=>c.type!=='modified')||ids.size!==base.ids.length)store.put({uid,split:true,ids:[...ids]});
+      };
+    });
   }
   function getPending(uid) {
     return transact(['pending'], 'readonly', (tx, done) => {
@@ -81,7 +113,15 @@
     return transact(['pending','lists'], 'readwrite', tx => {
       const lists = tx.objectStore('lists');
       lists.get(entry.uid).onsuccess = e => {
-        const rows = e.target.result?.items || [];
+        const base=e.target.result;
+        if(base?.split){
+          if(!base.ids.includes(entry.id)){
+            base.ids.push(entry.id);lists.put(base);
+            lists.put({uid:[entry.uid,entry.id],item:clean({...entry.item,id:entry.id})});
+          }
+          tx.objectStore('pending').delete(entry.key);return;
+        }
+        const rows = base?.items || [];
         if (!rows.some(row => row.id === entry.id)) rows.push({ ...entry.item, id: entry.id });
         lists.put({ uid: entry.uid, items: rows });
         tx.objectStore('pending').delete(entry.key);
@@ -94,37 +134,53 @@
     return [...rows.values()];
   }
   function getThumb(uid, id, version) {
-    return transact(['thumbs'], 'readwrite', (tx, done) => {
+    return transact(['thumbs','lists'], 'readwrite', (tx, done) => {
       const store = tx.objectStore('thumbs');
       store.get(thumbKey(uid,id,version)).onsuccess = e => {
         const value = e.target.result;
-        if(value) { value.touched = Date.now(); store.put(value); }
+        if(value) { const meta=tx.objectStore('lists');
+          meta.get('~thumb-index').onsuccess=event=>{
+            const index=event.target.result;
+            const row=index?.rows.find(r=>r.key===value.key);
+            if(row && Date.now()-row.touched>60000){row.touched=Date.now();meta.put(index);}
+          }; }
         done(value?.image || '');
       };
     });
   }
   function putThumb(uid,id,version,image) {
     if (!image || image.length * 2 > THUMB_LIMIT) return Promise.resolve();
-    return transact(['thumbs'], 'readwrite', tx => {
+    return transact(['thumbs','lists'], 'readwrite', tx => {
       const store = tx.objectStore('thumbs');
       const entry = { key: thumbKey(uid,id,version), ownerKey: keyFor(uid,id), image, bytes: image.length * 2, touched: Date.now() };
-      // Stream one thumbnail at a time and retain metadata only.
-      const second=String(id).endsWith('~second-photo');const limit=second?8*1024*1024:THUMB_LIMIT;
-      const rows=[];const cursorRequest=store.openCursor();
-      cursorRequest.onsuccess=e=>{
-        const cursor=e.target.result;
-        if(cursor){
-          const row=cursor.value;
-          if(row.ownerKey===entry.ownerKey)cursor.delete();
-          else if(String(row.ownerKey).endsWith('~second-photo')===second)rows.push({key:row.key,bytes:row.bytes,touched:row.touched});
-          cursor.continue();return;
+      const meta=tx.objectStore('lists'),key='~thumb-index';
+      const second=String(id).endsWith('~second-photo'),limit=second?8*1024*1024:THUMB_LIMIT;
+      if(entry.bytes>limit)return;
+      function insert(rows){
+        const keep=rows.filter(r=>{
+          if(r.ownerKey!==entry.ownerKey)return true;
+          store.delete(r.key);return false;
+        });
+        const group=keep.filter(r=>r.ownerKey.endsWith('~second-photo')===second);
+        let total=group.reduce((n,r)=>n+r.bytes,entry.bytes);
+        const evicted=new Set();
+        if(total>limit)for(const r of group.sort((a,b)=>a.touched-b.touched)){
+          store.delete(r.key);evicted.add(r.key);total-=r.bytes;if(total<=limit)break;
         }
-        rows.sort((a,b)=>a.touched-b.touched);
-        let total=rows.reduce((sum,row)=>sum+row.bytes,entry.bytes);
-        for(const row of rows){if(total<=limit)break;store.delete(row.key);total-=row.bytes;}
-        store.put(entry);
+        const {image:unused,...info}=entry;
+        store.put(entry);meta.put({uid:key,rows:[...keep.filter(r=>!evicted.has(r.key)),info]});
+      }
+      meta.get(key).onsuccess=e=>{
+        if(e.target.result){insert(e.target.result.rows);return;}
+        const rows=[];
+        store.openCursor().onsuccess=event=>{
+          const cursor=event.target.result;
+          if(!cursor){insert(rows);return;}
+          const {image:unused,...info}=cursor.value;
+          rows.push(info);cursor.continue();
+        };
       };
     });
   }
-  root.ZebrolOffline = { open, retryPending, confirmDifferent, discardPending, getList, putList, getPending, pendingOne, enqueue, confirm, setPendingError, merge, getThumb, putThumb, clean, THUMB_LIMIT };
+  root.ZebrolOffline = { open, saveRecords, retryPending, confirmDifferent, discardPending, getList, putList, getPending, pendingOne, enqueue, confirm, setPendingError, merge, getThumb, putThumb, clean, THUMB_LIMIT };
 })(typeof window !== 'undefined' ? window : globalThis);
