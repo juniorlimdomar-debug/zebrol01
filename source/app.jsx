@@ -133,7 +133,7 @@ async function convertLegacyPhoto(uid, item) {
   });
 }
 
-const LazyThumbnail = React.memo(function LazyThumbnail({ uid, item }) {
+const LazyThumbnail = React.memo(function LazyThumbnail({ uid, item, cover }) {
   const host = useRef(null);
   const [visible, setVisible] = useState(false);
   const [image, setImage] = useState('');
@@ -167,14 +167,14 @@ const LazyThumbnail = React.memo(function LazyThumbnail({ uid, item }) {
     return () => { active = false; };
   }, [uid, item.id, item.image, item.hasPhoto, item.photoVersion, item._pending, visible, retry]);
   return <div ref={host} className="aspect-[3/4] bg-gray-700 rounded mb-2 overflow-hidden">
-    {image && <img src={image} alt={item.name || 'Foto do cadastro'} loading="lazy" decoding="async" className="w-full h-full object-cover" />}
-    {failed && <button className="w-full h-full text-sm" onClick={e => { e.stopPropagation(); setRetry(n => n + 1); }}>Recarregar foto</button>}
+    {(cover||image) && <img src={cover||image} alt={item.name || 'Foto do cadastro'} loading="lazy" decoding="async" className="w-full h-full object-cover" />}
+    {!cover && failed && <button className="w-full h-full text-sm" onClick={e => { e.stopPropagation(); setRetry(n => n + 1); }}>Recarregar foto</button>}
   </div>;
-}, (a,b)=>a.uid===b.uid && a.item.id===b.item.id && a.item.name===b.item.name && a.item.image===b.item.image && a.item.hasPhoto===b.item.hasPhoto && a.item.photoVersion===b.item.photoVersion && a.item._pending===b.item._pending);
+}, (a,b)=>a.cover===b.cover && a.uid===b.uid && a.item.id===b.item.id && a.item.name===b.item.name && a.item.image===b.item.image && a.item.hasPhoto===b.item.hasPhoto && a.item.photoVersion===b.item.photoVersion && a.item._pending===b.item._pending);
 
 
 const offline = window.ZebrolOffline;
-const secondPhotos=ZebrolSecondPhoto.create(db,dataOwner,offline,maySync,notifications.event,notifications.actor);
+const secondPhotos=ZebrolSecondPhoto.create(db,dataOwner,offline,maySync,notifications.event,notifications.actor,makeThumbnail);
 let offlineSyncRunning = false;
 const offlineChanges = new EventTarget();
 const offlineChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('zebrol-pending-v1') : null;
@@ -919,6 +919,26 @@ function App() {
     }
   };
   const [selected, setSelected] = useState(null);
+  const [covers,setCovers]=useState(null);
+  const pendingCovers=covers?.uid===user?.uid&&covers?covers.rows:new Map();
+  useEffect(()=>{
+    if(!user)return;
+    let request=0;
+    const refresh=async()=>{
+      const seq=++request;
+      try{
+        const entries=await secondPhotos.pending(user.uid);
+        if(seq===request)setCovers({uid:user.uid,rows:new Map(entries.filter(e=>!e.blocked).map(e=>[e.id,e]))});
+      }catch(_){}
+    };
+    refresh();offlineChanges.addEventListener('change',refresh);
+    return()=>{request++;offlineChanges.removeEventListener('change',refresh);};
+  },[user?.uid]);
+  useEffect(()=>{
+    if(!selected||!user)return;
+    const latest=items.find(row=>row.id===selected.id);
+    if(latest?.photoVersion&&latest.photoVersion!==selected.photoVersion&&!latest._pending)openDetails(latest);
+  },[items,selected?.id,selected?.photoVersion,user?.uid]);
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const editingSnapshot=useRef(null);
@@ -1094,7 +1114,7 @@ function App() {
       if (!blob) throw new Error('Não foi possível preparar a foto. Tente outra imagem.');
       const image = await compressPhoto(blob);
       if(secondTarget.current){
-        await secondPhotos.enqueue(user.uid,secondTarget.current,image);
+        await secondPhotos.enqueue(user.uid,secondTarget.current,image,selected.photoVersion||'');
         announceOfflineChange();
         if(navigator.onLine)syncPending(user.uid);
         secondTarget.current=null;
@@ -1444,7 +1464,7 @@ function App() {
             onClick={()=>openDetails(item)}
             className="bg-gray-900 p-1 rounded cursor-pointer min-w-0 relative" style={item._pending ? { paddingBottom: 20 } : undefined}
           >
-            <LazyThumbnail uid={user.uid} item={item} />
+            <LazyThumbnail uid={user.uid} item={item} cover={pendingCovers.get(item.id)?.thumbnail} />
             <p className="text-center font-semibold text-xs leading-tight break-words">{item.name}</p>
             {item.type === "vehicle" && item.alert && <p className="text-center text-xs text-red-400 leading-tight break-words whitespace-pre-wrap">{item.alert}</p>}
             <p className="text-center text-xs text-gray-400 leading-tight break-words">{item.type === "vehicle" ? "🏍️ " + (item.ownerName || "Veículo") : item.vulgo}</p>
@@ -1463,7 +1483,7 @@ function App() {
             onClick={()=>openDetails(item)}
             className="bg-gray-900 p-1 rounded cursor-pointer min-w-0 relative" style={item._pending ? { paddingBottom: 20 } : undefined}
           >
-            <LazyThumbnail uid={user.uid} item={item} />
+            <LazyThumbnail uid={user.uid} item={item} cover={pendingCovers.get(item.id)?.thumbnail} />
             <p className="text-center font-semibold text-xs leading-tight break-words">{item.name}</p>
             {item.type === "vehicle" && item.alert && <p className="text-center text-xs text-red-400 leading-tight break-words whitespace-pre-wrap">{item.alert}</p>}
             <p className="text-center text-xs text-gray-400 leading-tight break-words">{item.type === "vehicle" ? "🏍️ " + (item.ownerName || "Veículo") : item.vulgo}</p>
@@ -1484,7 +1504,7 @@ function App() {
           <div ref={detailClose} className="detail-close"><button onClick={() => { openSequence.current++; setOpening(false); setSelected(null); }} disabled={processingImage || !!crop} aria-label="Fechar detalhes" className="px-3 text-red-400 text-2xl font-bold">×</button></div>
           <div className="mobile-scroll detail-content">
             {formError&&!crop&&secondTarget.current&&<p role="alert" className="text-red-300 text-sm">{formError}</p>}
-            <DetailPhotos key={user.uid+':'+selected.id} uid={user.uid} item={selected} onChoose={e=>handleChange(e,selected.id)} />
+            <DetailPhotos cover={pendingCovers.get(selected.id)} key={user.uid+':'+selected.id} uid={user.uid} item={selected} onChoose={e=>handleChange(e,selected.id)} />
             <div ref={detailText} className="detail-text space-y-1">
             {selected.type === 'vehicle' ? <>
               <p><b>Modelo:</b> {selected.model || selected.name}</p>
@@ -1699,10 +1719,11 @@ function App() {
 ReactDOM.createRoot(document.getElementById("root")).render(<App />);
 
 
-function DetailPhotos({uid,item,onChoose}){
+function DetailPhotos({uid,item,onChoose,cover}){
   const track=useRef(null),input=useRef(null),sequence=useRef(0);
   const [page,setPage]=useState(0),[photo,setPhoto]=useState(null),[error,setError]=useState(''),[loading,setLoading]=useState(false);
   useEffect(()=>{
+    if(cover){setPhoto(null);setError('');return;}
     if(page!==1)return;
     let active=true;
     const load=async()=>{
@@ -1713,13 +1734,14 @@ function DetailPhotos({uid,item,onChoose}){
     };
     load();offlineChanges.addEventListener('change',load);window.addEventListener('online',load);
     return()=>{active=false;sequence.current++;offlineChanges.removeEventListener('change',load);window.removeEventListener('online',load);};
-  },[uid,item.id,page]);
+  },[uid,item.id,page,cover?.token,item.photoVersion]);
+  useEffect(()=>{if(cover?.token){track.current?.scrollTo({left:0});setPage(0);}},[cover?.token]);
   const go=position=>{track.current?.scrollTo({left:position*track.current.clientWidth,behavior:'smooth'});};
   return <div className="detail-photo-wrap">
     <div ref={track} className="detail-photo-track" onScroll={e=>{const el=e.currentTarget;setPage(Math.round(el.scrollLeft/Math.max(1,el.clientWidth)));}}>
-      <div className="detail-photo-slot bg-gray-800">{item.image&&<img src={item.image} alt="Foto principal do cadastro" className="mobile-photo" />}</div>
+      <div className="detail-photo-slot bg-gray-800">{(cover?.image||item.image)&&<img src={cover?.image||item.image} alt="Foto principal do cadastro" className="mobile-photo" />}{cover&&<span className="absolute bottom-8 right-2 text-red-400 font-bold" title="Envio pendente">!</span>}</div>
       <div className="detail-photo-slot bg-gray-800 flex items-center justify-center">
-        {photo?.image?<img src={photo.image} alt="Segunda foto do cadastro" className="mobile-photo" />:
+        {cover?(item.image?<img src={item.image} alt="Foto anterior" className="mobile-photo" />:null):photo?.image?<img src={photo.image} alt="Segunda foto do cadastro" className="mobile-photo" />:
           loading?<span className="text-sm" role="status">Carregando foto…</span>:
           <button type="button" onClick={()=>input.current?.click()} aria-label="Adicionar segunda foto" className="text-4xl p-3">+</button>}
         {photo?.pending&&<span className="absolute bottom-8 right-2 text-red-400 font-bold" title={error||'Envio pendente'}>!</span>}

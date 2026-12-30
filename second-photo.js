@@ -1,6 +1,6 @@
 (function(root){
   'use strict';
-  function create(db,owner,offline,allowed,notify,actor=()=>''){
+  function create(db,owner,offline,allowed,notify,actor=()=>'',makeThumbnail){
     const queueKey=uid=>uid+'~second-photo-outbox';
     const cacheId=id=>id+'~second-photo';
     const refs=id=>{const item=db.collection('users').doc(owner()).collection('items').doc(id);return {item,photo:item.collection('photos').doc('second')};};
@@ -13,9 +13,9 @@
       });
     }
     const pending=uid=>offline.getList(queueKey(uid));
-    async function enqueue(uid,id,image){
+    async function enqueue(uid,id,image,previousVersion){
       if(!allowed(uid))throw new Error('Acesso não autorizado.');
-      const entry={id,image,token:crypto.randomUUID(),error:'',actorName:actor()};
+      const entry={id,image,thumbnail:await makeThumbnail(image),previousVersion,token:crypto.randomUUID(),error:'',actorName:actor()};
       await transaction(uid,rows=>{if(rows.some(row=>row.id===id))throw new Error('Esta segunda foto já está aguardando envio.');rows.push(entry);});
       return entry;
     }
@@ -26,16 +26,30 @@
         if(entry.blocked || (entry.nextAt||0)>Date.now())continue;
         if(!allowed(uid)||!navigator.onLine||root.ZebrolUpdateFrozen)return;
         try{
-          const r=refs(entry.id);
+          const r=refs(entry.id),full=r.item.collection('photos').doc('full'),thumb=r.item.collection('photos').doc('thumb');
+          const miniature=entry.thumbnail||await makeThumbnail(entry.image);
+          let previous='';
           await db.runTransaction(async tx=>{
             const parent=await tx.get(r.item),photo=await tx.get(r.photo);
             if(!parent.exists)throw Object.assign(new Error('O cadastro ainda não foi sincronizado ou foi excluído. A foto permanece neste aparelho.'),{code:'parent-missing'});
+            if(parent.data().photoVersion===entry.token)return;
             if(photo.exists){if(photo.data().token===entry.token)return;throw Object.assign(new Error('Outro aparelho já adicionou a segunda foto. Sua imagem pendente foi preservada.'),{code:'photo-conflict'});}
             if(!allowed(uid))throw new Error('Acesso não autorizado.');
-            tx.set(r.photo,{image:entry.image,token:entry.token});
+            const data=parent.data();
+            if(entry.previousVersion!==undefined && (data.photoVersion||'')!==entry.previousVersion)
+              throw Object.assign(new Error('A foto foi alterada em outro aparelho. Confira antes de continuar.'),{code:'photo-conflict'});
+            const original=await tx.get(full);
+            previous=data.image||(original.exists?original.data().image:'')||'';
+            if(previous.length>420000)throw Object.assign(new Error('A foto anterior excede o limite da segunda posição. As imagens foram preservadas.'),{code:'photo-conflict'});
+            if(data.hasPhoto&&!previous)throw new Error('Não foi possível recuperar a foto anterior.');
+            if(previous)tx.set(r.photo,{image:previous,token:entry.token});
+            tx.set(full,{image:entry.image,version:entry.token});
+            tx.set(thumb,{image:miniature,version:entry.token});
+            tx.update(r.item,{hasPhoto:true,photoVersion:entry.token,...(data.image?{image:firebase.firestore.FieldValue.delete()}:{})});
             notify?.('edited',entry.id,parent.data(),entry.actorName||'')(tx);
           });
-          await offline.putThumb(uid,cacheId(entry.id),'second',entry.image).catch(()=>{});
+          await offline.putThumb(uid,entry.id,entry.token,miniature).catch(()=>{});
+          if(previous)await offline.putThumb(uid,cacheId(entry.id),'second',previous).catch(()=>{});
           await transaction(uid,rows=>{const index=rows.findIndex(row=>row.id===entry.id&&row.token===entry.token);if(index>=0)rows.splice(index,1);});
           changed=true;
         }catch(error){
