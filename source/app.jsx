@@ -862,6 +862,12 @@ function parsePersonPaste(text){
   return {fields,warnings};
 }
 
+function CardFaction({item}){
+  const label=item.type==='vehicle'?'':String(item.faction||'').trim();
+  if(!label)return null;
+  return <span title={label} style={{position:'absolute',bottom:3,left:4,maxWidth:'42%',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',color:'#ff5252',fontSize:9,fontWeight:700,lineHeight:'11px',pointerEvents:'none',textShadow:'0 0 2px #111827'}}>{label}</span>;
+}
+
 function App() {
   const [user, setUser] = useState(null);
   const [accessStatus,setAccessStatus] = useState('checking');
@@ -1521,6 +1527,7 @@ function App() {
             <p className="text-center font-semibold text-xs leading-tight break-words">{item.name}</p>
             {item.type === "vehicle" && item.alert && <p className="text-center text-xs text-red-400 leading-tight break-words whitespace-pre-wrap">{item.alert}</p>}
             <p className="text-center text-xs text-gray-400 leading-tight break-words">{item.type === "vehicle" ? "🏍️ " + (item.ownerName || "Veículo") : item.vulgo}</p>
+            <CardFaction item={item} />
             {item._pending && <button type="button" aria-label="Envio pendente" title={item._pendingError || 'Envio pendente'} style={{ position: 'absolute', right: 4, bottom: 0, color: '#ef4444', fontWeight: 900, fontSize: 20, lineHeight: '20px', border: 0, background: 'transparent', padding: '0 4px' }} onClick={e => { e.stopPropagation(); showPending(item); }}>!</button>}
           </div>
         ))}
@@ -1540,6 +1547,7 @@ function App() {
             <p className="text-center font-semibold text-xs leading-tight break-words">{item.name}</p>
             {item.type === "vehicle" && item.alert && <p className="text-center text-xs text-red-400 leading-tight break-words whitespace-pre-wrap">{item.alert}</p>}
             <p className="text-center text-xs text-gray-400 leading-tight break-words">{item.type === "vehicle" ? "🏍️ " + (item.ownerName || "Veículo") : item.vulgo}</p>
+            <CardFaction item={item} />
             {item._pending && <button type="button" aria-label="Envio pendente" title={item._pendingError || 'Envio pendente'} style={{ position: 'absolute', right: 4, bottom: 0, color: '#ef4444', fontWeight: 900, fontSize: 20, lineHeight: '20px', border: 0, background: 'transparent', padding: '0 4px' }} onClick={e => { e.stopPropagation(); showPending(item); }}>!</button>}
           </div>
         ))}
