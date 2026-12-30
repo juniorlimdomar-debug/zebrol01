@@ -1719,7 +1719,53 @@ function App() {
 ReactDOM.createRoot(document.getElementById("root")).render(<App />);
 
 
+function PhotoViewer({src,onClose,onSwipe}){
+  const points=useRef(new Map()),last=useRef(null),gesture=useRef(null),image=useRef(null);
+  const pose=useRef({x:0,y:0,z:1});
+  useEffect(()=>{
+    const key=e=>{if(e.key==='Escape')onClose();};
+    window.addEventListener('keydown',key);
+    return()=>window.removeEventListener('keydown',key);
+  },[]);
+  const distance=()=>{const [a,b]=[...points.current.values()];return Math.hypot(a.x-b.x,a.y-b.y);};
+  function down(e){
+    if(e.button!==0)return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    points.current.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    gesture.current={...pose.current,startX:e.clientX,startY:e.clientY,time:Date.now(),pinch:points.current.size>1,base:points.current.size===2?Math.max(1,distance()):1};
+  }
+  function move(e){
+    const g=gesture.current;
+    if(!g||!points.current.has(e.pointerId))return;
+    points.current.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    const z=points.current.size===2?Math.max(1,Math.min(5,g.z*distance()/g.base)):g.z;
+    const clamp=(v,size)=>Math.sign(v)*Math.min(Math.abs(v),size*(z-1)/2);
+    const x=clamp(g.x+(g.pinch?0:e.clientX-g.startX),image.current.clientWidth);
+    const y=clamp(g.y+(g.pinch?0:e.clientY-g.startY),image.current.clientHeight);
+    pose.current={x,y,z};image.current.style.transform='translate('+x+'px,'+y+'px) scale('+z+')';
+  }
+  function up(e){
+    points.current.delete(e.pointerId);
+    const g=gesture.current;
+    if(!g||g.pinch||e.type==='pointercancel'){last.current=null;gesture.current=null;return;}
+    gesture.current=null;
+    const dx=e.clientX-g.startX,dy=e.clientY-g.startY;
+    if(g.z===1&&Math.abs(dx)>45&&Math.abs(dx)>Math.abs(dy)*1.5){last.current=null;onSwipe(dx<0?1:-1);return;}
+    if(Math.hypot(dx,dy)>12||Date.now()-g.time>350){last.current=null;return;}
+    const prev=last.current;
+    if(prev&&Date.now()-prev.time<360&&Math.hypot(prev.x-e.clientX,prev.y-e.clientY)<32)onClose();
+    else last.current={time:Date.now(),x:e.clientX,y:e.clientY};
+  }
+  return ReactDOM.createPortal(<div role="dialog" aria-label="Foto ampliada" aria-modal="true" style={{position:'fixed',inset:0,zIndex:10000,background:'black',overflow:'hidden',touchAction:'none',userSelect:'none'}}>
+    <div style={{width:'100%',height:'100%',display:'grid',placeItems:'center'}} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}>
+      <img ref={image} draggable={false} src={src} alt="Foto do cadastro ampliada" style={{width:'100%',height:'100%',position:'absolute',objectFit:'contain',pointerEvents:'none'}}/>
+    </div>
+
+  </div>,document.body);
+}
+
 function DetailPhotos({uid,item,onChoose,cover}){
+  const [expanded,expand]=useState(null),tap=useRef(null),swipeRequest=useRef(0);
   const track=useRef(null),input=useRef(null),sequence=useRef(0);
   const [page,setPage]=useState(0),[photo,setPhoto]=useState(null),[error,setError]=useState(''),[loading,setLoading]=useState(false);
   useEffect(()=>{
@@ -1736,12 +1782,38 @@ function DetailPhotos({uid,item,onChoose,cover}){
     return()=>{active=false;sequence.current++;offlineChanges.removeEventListener('change',load);window.removeEventListener('online',load);};
   },[uid,item.id,page,cover?.token,item.photoVersion]);
   useEffect(()=>{if(cover?.token){track.current?.scrollTo({left:0});setPage(0);}},[cover?.token]);
+  const images=[cover?.image||item.image,cover?item.image:photo?.image];
+  const closeViewer=()=>{swipeRequest.current++;expand(null);};
+  const swipe=async direction=>{
+    const target=expanded+direction;
+    if(target<0||target>1)return;
+    const request=++swipeRequest.current;
+    if(!images[target]){
+      if(cover||target!==1)return;
+      try{
+        const result=await withPhotoDeadline(secondPhotos.load(uid,item.id));
+        if(request!==swipeRequest.current||!result.image)return;
+        setPhoto(result);
+      }catch(_){return;}
+    }
+    expand(target);setPage(target);if(track.current)track.current.scrollLeft=target*track.current.clientWidth;
+  };
+  function gestures(index){
+    return {draggable:false,style:{touchAction:'manipulation'},onPointerCancel:()=>{tap.current=null;},onPointerUp:e=>{
+      if(!e.isPrimary||e.button!==0)return;
+      const old=tap.current;
+      if(old&&old.index===index&&Date.now()-old.time<360&&Math.hypot(e.clientX-old.x,e.clientY-old.y)<32){
+        tap.current=null;expand(index);
+      }else tap.current={index,time:Date.now(),x:e.clientX,y:e.clientY};
+    }};
+  }
   const go=position=>{track.current?.scrollTo({left:position*track.current.clientWidth,behavior:'smooth'});};
   return <div className="detail-photo-wrap">
+    {expanded!==null&&images[expanded]&&<PhotoViewer key={expanded} src={images[expanded]} onClose={closeViewer} onSwipe={swipe}/>}
     <div ref={track} className="detail-photo-track" onScroll={e=>{const el=e.currentTarget;setPage(Math.round(el.scrollLeft/Math.max(1,el.clientWidth)));}}>
-      <div className="detail-photo-slot bg-gray-800">{(cover?.image||item.image)&&<img src={cover?.image||item.image} alt="Foto principal do cadastro" className="mobile-photo" />}{cover&&<span className="absolute bottom-8 right-2 text-red-400 font-bold" title="Envio pendente">!</span>}</div>
+      <div className="detail-photo-slot bg-gray-800">{(cover?.image||item.image)&&<img {...gestures(0)} src={cover?.image||item.image} alt="Foto principal do cadastro" className="mobile-photo" />}{cover&&<span className="absolute bottom-8 right-2 text-red-400 font-bold" title="Envio pendente">!</span>}</div>
       <div className="detail-photo-slot bg-gray-800 flex items-center justify-center">
-        {cover?(item.image?<img src={item.image} alt="Foto anterior" className="mobile-photo" />:null):photo?.image?<img src={photo.image} alt="Segunda foto do cadastro" className="mobile-photo" />:
+        {cover?(item.image?<img {...gestures(1)} src={item.image} alt="Foto anterior" className="mobile-photo" />:null):photo?.image?<img {...gestures(1)} src={photo.image} alt="Segunda foto do cadastro" className="mobile-photo" />:
           loading?<span className="text-sm" role="status">Carregando foto…</span>:
           <button type="button" onClick={()=>input.current?.click()} aria-label="Adicionar segunda foto" className="text-4xl p-3">+</button>}
         {photo?.pending&&<span className="absolute bottom-8 right-2 text-red-400 font-bold" title={error||'Envio pendente'}>!</span>}
